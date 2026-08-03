@@ -830,9 +830,19 @@ class JQToDaQmtConverter:
 
         if analysis.get('uses_get_current_data'):
             parts.extend([
+                'class _CurrentDataDict(dict):',
+                '    """容错字典：不存在的代码返回默认对象"""',
+                '    def __missing__(self, key):',
+                '        obj = type("_DefaultData", (), {})()',
+                '        obj.last_price = 0; obj.close = 0; obj.paused = False',
+                '        obj.high_limit = 9999; obj.low_limit = 0',
+                '        obj.is_st = False; obj.day_open = 0; obj.volume = 0',
+                '        obj.name = key',
+                '        return obj',
+                '',
                 'def _get_current_data_compat(codes=None):',
                 '    """兼容聚宽 get_current_data 的数据结构"""',
-                '    _result = {}',
+                '    _result = _CurrentDataDict()',
                 '    if codes is None:',
                 '        return _result',
                 '    _ticks = ContextInfo.get_full_tick(codes)',
