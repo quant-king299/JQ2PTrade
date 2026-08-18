@@ -372,6 +372,9 @@ class JQToPtradeUnifiedConverter:
         # 25. v5.3: time='every_bar' → 多时段run_daily
         result = self._convert_every_bar(result)
 
+        # 25.1 PTrade 定时任务线程数有限；任务过多时改由 handle_data/after_trading_end 统一调度
+        result = self._consolidate_run_daily_schedules(result)
+
         # 26. v5.3: 持仓属性映射 (total_amount→amount, closeable_amount→enable_amount, avg_cost→cost_basis, price→last_sale_price)
         result = self._convert_position_attrs(result)
 
@@ -399,7 +402,135 @@ class JQToPtradeUnifiedConverter:
         # 34. v5.3: 性能优化——get_security_name移除Tushare API调用
         result = self._optimize_get_security_name(result)
 
+        # 34.1 全池 ETF 扫描：逐标的行情查询改为分批查询
+        result = self._optimize_full_pool_scans(result)
+
+        # 35. PTrade 回测卖出后组合快照延迟刷新：用预期持仓衔接同一时点的买入
+        result = self._fix_same_bar_rotation_state(result)
+
         return result
+
+    @staticmethod
+    def _replace_top_level_function(code: str, name: str, transform) -> Tuple[str, bool]:
+        """对一个顶层函数体做定向变换，避免影响同名调用或其他函数。"""
+        pattern = re.compile(
+            rf'^(def\s+{re.escape(name)}\s*\([^\n]*\):\n)(.*?)(?=^def\s+|\Z)',
+            re.MULTILINE | re.DOTALL,
+        )
+        match = pattern.search(code)
+        if not match:
+            return code, False
+        new_body = transform(match.group(2))
+        if new_body == match.group(2):
+            return code, False
+        return code[:match.start(2)] + new_body + code[match.end(2):], True
+
+    def _fix_same_bar_rotation_state(self, code: str) -> str:
+        """修复卖出成功后 PTrade portfolio 快照未及时刷新的轮动空窗。"""
+        if ('def execute_sell_trades(' not in code or 'def buy_routine(' not in code
+                or 'context.target_etfs_list' not in code):
+            return code
+
+        changed = False
+        if 'context.expected_positions_after_sell' not in code:
+            init_pattern = re.compile(
+                r'^(?P<indent>[ \t]*)context\.target_etfs_list\s*=\s*\[\]\s*$',
+                re.MULTILINE,
+            )
+            init_match = init_pattern.search(code)
+            if init_match:
+                indent = init_match.group('indent')
+                addition = (
+                    '\n' + indent + 'context.sell_executed_today = False'
+                    '\n' + indent + 'context.expected_positions_after_sell = []'
+                )
+                code = code[:init_match.end()] + addition + code[init_match.end():]
+                changed = True
+
+        expected_positions_expr = "set(getattr(context, 'expected_positions_after_sell', []))"
+        actual_positions_expr = 'set(context.portfolio.positions.keys())'
+
+        def use_expected_positions(body: str, with_log: bool = False) -> str:
+            if 'expected_positions_after_sell' in body:
+                return body
+            replacement = (
+                "    if getattr(context, 'sell_executed_today', False):\n"
+                f"        current_positions = {expected_positions_expr}\n"
+                "    else:\n"
+                f"        current_positions = {actual_positions_expr}"
+            )
+            if with_log:
+                replacement = (
+                    "    if getattr(context, 'sell_executed_today', False):\n"
+                    f"        current_positions = {expected_positions_expr}\n"
+                    "        log.info(f\"🔄 【买入流水线】使用卖出后的预期持仓: {list(current_positions)}\")\n"
+                    "    else:\n"
+                    f"        current_positions = {actual_positions_expr}\n"
+                    "        log.info(f\"📊 【买入流水线】使用实际持仓: {list(current_positions)}\")"
+                )
+            return body.replace(
+                '    current_positions = ' + actual_positions_expr,
+                replacement,
+                1,
+            )
+
+        for function_name, with_log in (
+            ('buy_routine', True),
+            ('execute_buy_trades', False),
+            ('execute_buy_with_trend', False),
+        ):
+            code, function_changed = self._replace_top_level_function(
+                code, function_name,
+                lambda body, _with_log=with_log: use_expected_positions(body, _with_log))
+            changed = changed or function_changed
+
+        def transform_sell(body: str) -> str:
+            if 'expected_positions_after_sell' in body:
+                return body
+            new_body = body.replace(
+                '    sell_count = 0',
+                '    sell_count = 0\n'
+                '    expected_positions = set(current_positions)\n'
+                '    context.sell_executed_today = True',
+                1,
+            )
+            new_body = new_body.replace(
+                '                sell_count += 1',
+                '                sell_count += 1\n'
+                '                expected_positions.discard(security)',
+                1,
+            )
+            new_body = new_body.replace(
+                '    log.info(f"本次共计划卖出{sell_count}只ETF。")',
+                '    context.expected_positions_after_sell = list(expected_positions)\n'
+                '    log.info(f"🔄 【卖出流水线】实际持仓: {current_positions}，目标ETF: {target_etfs}，预期卖出后持仓: {context.expected_positions_after_sell}")\n'
+                '    log.info(f"本次共计划卖出{sell_count}只ETF。")',
+                1,
+            )
+            return new_body
+
+        code, sell_changed = self._replace_top_level_function(code, 'execute_sell_trades', transform_sell)
+        changed = changed or sell_changed
+
+        def transform_reset(body: str) -> str:
+            if 'sell_executed_today' in body:
+                return body
+            return body.replace(
+                '    context.pending_buy_etfs = []',
+                '    context.pending_buy_etfs = []\n'
+                '    context.sell_executed_today = False\n'
+                '    context.expected_positions_after_sell = []',
+                1,
+            )
+
+        code, reset_changed = self._replace_top_level_function(code, 'reset_daily_flags', transform_reset)
+        changed = changed or reset_changed
+
+        if changed:
+            self.conversion_report['changes'].append(
+                '轮动缓存：卖出后使用预期持仓执行同一时点买入（PTrade回测快照延迟兼容）'
+            )
+        return code
 
     def _handle_get_current_data(self, code: str, strategy_type: StrategyType) -> str:
         """
@@ -835,7 +966,7 @@ def get_current_data_compat(security_list=None):
             time_str = match.group(3).strip() if match.group(3) else "'09:30'"
 
             # 如果time_str没有引号，加上引号
-            if time_str and not time_str.startswith("'") and not time_str.startswith('"'):
+            if time_str and re.fullmatch(r'\d{1,2}:\d{2}', time_str):
                 time_str = f"'{time_str}'"
 
             weekly_functions.append({'name': func_name, 'weekday': weekday})
@@ -863,7 +994,7 @@ def get_current_data_compat(security_list=None):
             monthday = match.group(2) if match.group(2) else "1"
             time_str = match.group(3).strip() if match.group(3) else "'09:30'"
 
-            if time_str and not time_str.startswith("'") and not time_str.startswith('"'):
+            if time_str and re.fullmatch(r'\d{1,2}:\d{2}', time_str):
                 time_str = f"'{time_str}'"
 
             if func_name:
@@ -890,7 +1021,7 @@ def get_current_data_compat(security_list=None):
             func_name = match.group(1).strip()
             time_str = match.group(2).strip() if match.group(2) else "'9:30'"
 
-            if time_str and not time_str.startswith("'") and not time_str.startswith('"'):
+            if time_str and re.fullmatch(r'\d{1,2}:\d{2}', time_str):
                 time_str = f"'{time_str}'"
 
             return f'run_daily(context, {func_name}, time={time_str})'
@@ -1063,7 +1194,7 @@ def get_current_data_compat(security_list=None):
     # ========================================================================
 
     def _convert_set_slippage(self, code: str) -> str:
-        """转换 set_slippage(FixedSlippage(N)) → set_slippage(N)"""
+        """转换聚宽滑点对象为 PTrade 数值滑点。"""
         # set_slippage(FixedSlippage(0)) → set_slippage(0)
         new_code = re.sub(
             r'set_slippage\s*\(\s*FixedSlippage\s*\(\s*([^)]+)\s*\)\s*\)',
@@ -1073,6 +1204,17 @@ def get_current_data_compat(security_list=None):
         if new_code != code:
             self.conversion_report['changes'].append(
                 "set_slippage(FixedSlippage(N)) → set_slippage(N) (PTrade期望数字)"
+            )
+        code = new_code
+        # set_slippage(PriceRelatedSlippage(0.0001), type='fund') → set_slippage(slippage=0.0001)
+        new_code = re.sub(
+            r'set_slippage\s*\(\s*PriceRelatedSlippage\s*\(\s*([^)]+)\s*\)\s*(?:,\s*type\s*=\s*["\'][^"\']+["\'])?\s*\)',
+            r'set_slippage(slippage=\1)',
+            code,
+        )
+        if new_code != code:
+            self.conversion_report['changes'].append(
+                'set_slippage(PriceRelatedSlippage(N)) → set_slippage(slippage=N)'
             )
         return new_code
 
@@ -1693,6 +1835,80 @@ def _get_market_cap_ts(stock_list, date_str):
 
         return code
 
+    def _consolidate_run_daily_schedules(self, code: str) -> str:
+        """PTrade 定时任务超过 5 个时，改为单一框架回调分发。
+
+        PTrade 文档限制 run_daily 与 run_interval 累计超过 5 个时可能阻塞。
+        聚宽策略常注册十余个任务，直接转换虽能编译但回测不可靠；这里保留
+        原触发时间和函数，只把注册方式收敛为 handle_data/after_trading_end 调度。
+        """
+        call_pattern = re.compile(
+            r'run_daily\s*\(\s*context\s*,\s*([^,\)]+?)\s*,\s*'
+            r'(?:time\s*=\s*)?([^\)]+?)\s*\)'
+        )
+        if len(call_pattern.findall(code)) <= 5 or '__ptrade_schedule(context,' in code:
+            return code
+
+        code = call_pattern.sub(
+            lambda m: f'__ptrade_schedule(context, {m.group(1).strip()}, {m.group(2).strip()})',
+            code,
+        )
+
+        dispatcher = '''
+def __ptrade_schedule(context, func, run_time='09:30'):
+    """在 initialize 中登记任务，避免 PTrade 多 run_daily 任务阻塞。"""
+    if not hasattr(context, '_ptrade_schedules'):
+        context._ptrade_schedules = []
+    context._ptrade_schedules.append((str(run_time), func))
+
+
+def __ptrade_dispatch(context, after_close=False):
+    """按原 run_daily 时间触发任务；每任务每天最多执行一次。"""
+    try:
+        current_dt = getattr(getattr(context, 'blotter', None), 'current_dt', context.current_dt)
+        now_time = current_dt.strftime('%H:%M')
+        today = current_dt.strftime('%Y-%m-%d')
+    except Exception:
+        return
+    fired = getattr(context, '_ptrade_schedule_fired', {})
+    for index, (run_time, func) in enumerate(getattr(context, '_ptrade_schedules', [])):
+        # PTrade 分钟回测通常止于 15:00；盘后任务交给 after_trading_end。
+        is_after_close = run_time > '15:00'
+        if is_after_close != after_close or (not after_close and now_time < run_time):
+            continue
+        key = (today, index)
+        if key in fired:
+            continue
+        try:
+            func(context)
+            fired[key] = True
+        except Exception as exc:
+            log.error(f'定时任务 {getattr(func, "__name__", func)} 执行异常: {exc}')
+    context._ptrade_schedule_fired = fired
+'''
+
+        handle_pattern = re.compile(r'^(def\s+handle_data\s*\([^\n]*\):\n)', re.MULTILINE)
+        if handle_pattern.search(code):
+            code = handle_pattern.sub(r'\1    __ptrade_dispatch(context)\n', code, count=1)
+        else:
+            code += '\n\ndef handle_data(context, data):\n    __ptrade_dispatch(context)\n'
+
+        after_pattern = re.compile(r'^(def\s+after_trading_end\s*\([^\n]*\):\n)', re.MULTILINE)
+        if after_pattern.search(code):
+            code = after_pattern.sub(r'\1    __ptrade_dispatch(context, after_close=True)\n', code, count=1)
+        else:
+            code += '\n\ndef after_trading_end(context, data):\n    __ptrade_dispatch(context, after_close=True)\n'
+
+        anchor = re.search(r'^def\s+initialize\s*\(', code, re.MULTILINE)
+        if anchor:
+            code = code[:anchor.start()] + dispatcher + '\n' + code[anchor.start():]
+        else:
+            code += '\n' + dispatcher
+        self.conversion_report['changes'].append(
+            '定时任务超过5个：run_daily统一改为handle_data/after_trading_end调度'
+        )
+        return code
+
     def _convert_position_attrs(self, code: str) -> str:
         """v5.3: 持仓属性映射 total_amount→amount, closeable_amount→enable_amount, avg_cost→cost_basis, price→last_sale_price"""
         mappings = [
@@ -1909,26 +2125,120 @@ def _batch_check_suspended(etf_list, context, minute_count=10):
     except Exception:
         return set()
 '''
-        code = re.sub(
-            r'(close_pivot\s*=\s*hist_df\.pivot\([^)]+\))',
-            batch_func + r'\n\1',
-            code
-        )
+        target_func = re.search(r'^def\s+get_final_ranked_etfs\s*\(', code, re.MULTILINE)
+        if not target_func:
+            return code
+        # 必须作为顶层辅助函数注入；插入到策略函数内部会破坏后续代码缩进。
+        code = code[:target_func.start()] + batch_func + '\n' + code[target_func.start():]
         self.conversion_report['changes'].append('性能优化：注入批量停牌检查_batch_check_suspended')
 
         # 在get_final_ranked_etfs中替换逐个is_temporarily_suspended为批量
         code = re.sub(
-            r'(\s+)if is_temporarily_suspended\((\w+),\s*context\):\s*\n\s+[^\n]+\n\s+continue',
-            r'\1if \2 in suspended_set:\n\1    continue',
-            code
+            r'(?m)^(?P<indent>[ \t]*)if is_temporarily_suspended\((?P<security>\w+),\s*context\):\s*\n'
+            r'(?P=indent)[ \t]+[^\n]+\n(?P=indent)continue',
+            lambda match: (
+                f"{match.group('indent')}if {match.group('security')} in suspended_set:\n"
+                f"{match.group('indent')}    continue"
+            ),
+            code,
         )
 
         # 在遍历循环前添加批量检查调用
         code = re.sub(
-            r'(# =+\s*遍历ETF计算动量得分\s*=+\s*)',
-            r'suspended_set = _batch_check_suspended(etf_set, context)\n    \1',
-            code
+            r'(?m)^(?P<indent>[ \t]*)(?P<marker># =+\s*遍历ETF计算动量得分\s*=+\s*)$',
+            lambda match: (
+                f"{match.group('indent')}suspended_set = _batch_check_suspended(etf_set, context)\n"
+                f"{match.group('indent')}{match.group('marker')}"
+            ),
+            code,
+            count=1,
         )
+        return code
+
+    def _optimize_full_pool_scans(self, code: str) -> str:
+        """优化全池 ETF 扫描：将循环中的逐只日线查询改为分批行情请求。"""
+        required = ('def market_broadcast(', 'def get_top20_etfs_by_growth(', 'for etf in all_etfs:')
+        if not all(marker in code for marker in required) or 'def _ptrade_batch_price_by_code(' in code:
+            return code
+
+        helper = '''
+def _ptrade_batch_price_by_code(securities, end_date, count, fields, fq=None, batch_size=100):
+    """PTrade 多标的行情按 code 拆分；批量异常时回退逐只请求。"""
+    result = {}
+    securities = list(dict.fromkeys(securities))
+    for start in range(0, len(securities), batch_size):
+        batch = securities[start:start + batch_size]
+        try:
+            data = get_price(batch, end_date=end_date, count=count,
+                             frequency='daily', fields=fields, fq=fq)
+            if data is not None and not data.empty and 'code' in data.columns:
+                for security, group in data.groupby('code'):
+                    result[security] = group.copy()
+                continue
+        except Exception as exc:
+            log.debug(f'批量行情获取异常，将逐只回退: {exc}')
+        for security in batch:
+            try:
+                data = get_price(security, end_date=end_date, count=count,
+                                 frequency='daily', fields=fields, fq=fq)
+                if data is not None and not data.empty:
+                    result[security] = data
+            except Exception:
+                continue
+    return result
+'''
+        changed = False
+
+        def market_transform(body: str) -> str:
+            nonlocal changed
+            marker = '    all_etfs = context.all_etf_pool\n'
+            if marker not in body:
+                return body
+            setup = marker + (
+                "    current_data = get_current_data_compat(all_etfs)\n"
+                "    history_by_code = _ptrade_batch_price_by_code(\n"
+                "        all_etfs, context.current_dt.strftime('%Y-%m-%d %H:%M'), max(days, 7),\n"
+                "        ['close', 'high', 'low', 'open'], fq='dypre'\n"
+                "    )\n"
+            )
+            updated = body.replace(marker, setup, 1)
+            updated = updated.replace('if get_current_data_compat(stock_list)[etf].paused:',
+                                      'if current_data.get(etf) is None or current_data[etf].paused:')
+            updated = re.sub(
+                r"hist = get_price\(etf, max\(days, 7\), '1d', \['close', 'high', 'low', 'open'\]\)",
+                'hist = history_by_code.get(etf)', updated, count=1)
+            updated = updated.replace('live = get_current_data_compat(stock_list)[etf].last_price',
+                                      'live = current_data.get(etf).last_price if current_data.get(etf) else None')
+            if updated != body:
+                changed = True
+            return updated
+
+        def growth_transform(body: str) -> str:
+            nonlocal changed
+            marker = '    processed_count = 0\n'
+            if marker not in body:
+                return body
+            setup = marker + (
+                "    history_by_code = _ptrade_batch_price_by_code(\n"
+                "        all_etfs, context.current_dt.strftime('%Y-%m-%d %H:%M'), lookback_days + 5,\n"
+                "        ['close', 'volume'], fq='dypre'\n"
+                "    )\n"
+            )
+            updated = body.replace(marker, setup, 1)
+            updated = re.sub(
+                r"hist = get_price\(etf, lookback_days \+ 5, '1d', \['close', 'volume'\]\)",
+                'hist = history_by_code.get(etf)', updated, count=1)
+            if updated != body:
+                changed = True
+            return updated
+
+        code, _ = self._replace_top_level_function(code, 'market_broadcast', market_transform)
+        code, _ = self._replace_top_level_function(code, 'get_top20_etfs_by_growth', growth_transform)
+        if not changed:
+            return code
+        anchor = re.search(r'^def\s+market_broadcast\s*\(', code, re.MULTILINE)
+        code = code[:anchor.start()] + helper + '\n' + code[anchor.start():]
+        self.conversion_report['changes'].append('性能优化：全池ETF扫描改为分批行情查询')
         return code
 
     def _optimize_get_security_name(self, code: str) -> str:
