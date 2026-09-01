@@ -17,6 +17,17 @@ python cli.py your_strategy.py -o output.py
 python run_converter_gui.py
 ```
 
+## 转换后离线检查
+
+QMT 和 PTrade 的行情接口契约不同，转换后可先运行静态检查，不需要安装或连接任一平台：
+
+```bash
+python utils/strategy_contract_checker.py "大QMT代码/五福策略.txt" --platform qmt
+python utils/strategy_contract_checker.py "ptrade代码/五福策略.txt" --platform ptrade
+```
+
+检查器只验证 Python 语法、QMT/PTrade 参数、`handlebar` 重复调用和明显的 0 股委托；它不替代目标平台的真实回测。
+
 ## 项目结构
 
 ```
@@ -56,6 +67,34 @@ JQ2PTrade/
 | 聚宽 JoinQuant | PTrade | ✅ |
 | 聚宽 JoinQuant | EasyXT (miniQMT) | ✅ |
 | 聚宽 JoinQuant | 大QMT（内置Python） | ✅ |
+| MiniQMT / EasyXT | 大QMT（内置Python） | ✅（事件式兼容转换） |
+
+## MiniQMT / EasyXT 转大QMT
+
+该转换器用于把本地独立进程策略迁移到大QMT内置Python。它会生成标准
+`init(ContextInfo)` / `handlebar(ContextInfo)` 入口，并注入 EasyXT、`xtdata`、
+`XtQuantTrader` 常用接口的兼容层。
+
+```bash
+python easyxt_to_daqmt_cli.py my_easyxt_strategy.py
+
+# 指定账号与输出文件
+python easyxt_to_daqmt_cli.py my_strategy.py \
+  -a 你的资金账号 -o my_strategy_大QMT.txt
+```
+
+自动支持：
+
+- 已经采用 `init/handlebar` 的 EasyXT 或 MiniQMT 策略；
+- `initialize + run_strategy/on_data/on_bar` 等函数式独立策略；
+- 继承 EasyXT `BaseStrategy` 并实现 `initialize/on_data` 的类式策略；
+- EasyXT 行情、板块、交易日、财务、账户、持仓、委托、成交和交易接口；
+- `xtdata` 行情/订阅接口和 `XtQuantTrader` 下单、查询、撤单接口；
+- 将订阅回调调度到大QMT `handlebar`，移除独立脚本的 `run_forever` 主循环；
+- 回测中的当前时间和实时价格绑定到回测K线，避免未来数据污染。
+
+转换后仍需人工核对线程、异步任务、永久循环、第三方数据源和自定义本地模块。
+数据下载调用会变为空操作，历史行情和财务数据需要提前在QMT数据管理中下载。
 
 ## 使用说明
 

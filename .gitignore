@@ -41,3 +41,4 @@ api_docs/
 回测结果/ETF热门主题轮动_EasyXT回测_交易记录.csv
 回测结果/ETF热门主题轮动_EasyXT回测_每日持仓.csv
 转换输入/知识星球_ETF热门主题轮动_MiniQMT.py
+converters/test_easyxt_to_daqmt.py
