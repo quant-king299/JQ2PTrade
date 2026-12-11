@@ -7,7 +7,7 @@ import pandas as pd
 
 
 class Position:
-    __slots__ = ('stock', 'amount', 'cost_basis', 'enable_amount')
+    __slots__ = ('stock', 'amount', 'cost_basis', 'enable_amount', '_portfolio')
 
     def __init__(self, stock: str = '', amount: int = 0,
                  cost_basis: float = 0.0, enable_amount: int = 0):
@@ -15,6 +15,21 @@ class Position:
         self.amount = amount
         self.cost_basis = cost_basis
         self.enable_amount = enable_amount
+        self._portfolio = None
+
+    @property
+    def cost_amount(self):
+        return self.cost_basis
+
+    @property
+    def total_amount(self):
+        return self.amount
+
+    @property
+    def price(self):
+        if self._portfolio and self._portfolio._data_loader and self._portfolio._current_dt is not None:
+            return self._portfolio._data_loader.get_price(self.stock, self._portfolio._current_dt)
+        return 0.0
 
     def __repr__(self):
         return (f"Position({self.stock}, amount={self.amount}, "
@@ -46,7 +61,20 @@ class Portfolio:
             self._positions[security] = Position(
                 stock=security, amount=0, cost_basis=0.0, enable_amount=0
             )
+            self._positions[security]._portfolio = self
         return self._positions[security]
+
+    @property
+    def positions(self):
+        return self.get_positions()
+
+    @property
+    def available_cash(self):
+        return self.cash
+
+    @property
+    def total_value(self):
+        return self.portfolio_value
 
     def get_positions(self) -> dict[str, Position]:
         return {k: v for k, v in self._positions.items() if v.amount > 0}
@@ -70,6 +98,7 @@ class Context:
     def __init__(self, portfolio: Portfolio, blotter: Blotter):
         self.portfolio = portfolio
         self.blotter = blotter
+        self.previous_date = None
 
     @property
     def current_dt(self) -> pd.Timestamp:

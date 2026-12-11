@@ -1,0 +1,507 @@
+# 聚宽订单/成交视图。passorder返回值不是委托号；所有状态以QMT回报为准。
+import datetime as _jq_ticket_dt
+import math as _jq_ticket_math
+import hashlib as _jq_ticket_hash
+from enum import Enum as _JQEnum
+
+
+class OrderStatus(_JQEnum):
+    new = 8
+    open = 0
+    filled = 1  # 聚宽filled是部分成交，held才是全部成交。
+    canceled = 2
+    rejected = 3
+    held = 4
+    pending_cancel = 9
+
+
+class _JQOrderUnconfirmed(RuntimeError):
+    pass
+
+
+_JQ_ORDER_STATE = {'tickets': [], 'sequence': 0, 'basis': None, 'seen_deals': set(), 'trade_snapshots': {}}
+
+
+def _jq_reset_orders():
+    _JQ_ORDER_STATE['tickets'] = []
+    _JQ_ORDER_STATE['sequence'] = 0
+    _JQ_ORDER_STATE['basis'] = None
+    _JQ_ORDER_STATE['seen_deals'] = set()
+    _JQ_ORDER_STATE['trade_snapshots'] = {}
+
+
+def _jq_ticket_now(C):
+    if not C.do_back_test:
+        return _jq_ticket_dt.datetime.now()
+    if C.barpos < 0:
+        text = str(C.start).replace('-', '').replace(':', '').replace(' ', '')
+        return _jq_ticket_dt.datetime.strptime(text, '%Y%m%d' if len(text) == 8 else '%Y%m%d%H%M%S')
+    return _jq_ticket_dt.datetime.strptime(
+        str(timetag_to_datetime(C.get_bar_timetag(C.barpos), '%Y%m%d%H%M%S')), '%Y%m%d%H%M%S')
+
+
+def _jq_record_time(row, date_field, time_field):
+    day = str(getattr(row, date_field, '')).replace('-', '')
+    clock = str(getattr(row, time_field, '')).replace(':', '')
+    if len(day) != 8 or not day.isdigit() or len(clock) != 6 or not clock.isdigit():
+        raise ValueError('QMT回报缺少可靠的日期/时间，不能猜测订单或成交归属')
+    return _jq_ticket_dt.datetime.strptime(day + clock, '%Y%m%d%H%M%S')
+
+
+def _jq_ticket_code(code):
+    return str(code).replace('.XSHG', '.SH').replace('.XSHE', '.SZ')
+
+
+def _jq_record_code(row):
+    return str(row.m_strInstrumentID) + '.' + str(row.m_strExchangeID)
+
+
+def _jq_portfolio_strategy_name(C, pindex=0):
+    configs = getattr(C, '_jq_subportfolio_configs', ())
+    if configs:
+        if isinstance(pindex, bool) or not isinstance(pindex, int) or not 0 <= pindex < len(configs):
+            raise IndexError('聚宽pindex越界: %s' % pindex)
+        if len(configs) > 1 and not getattr(C, 'is_local_validation', False):
+            return '%s__JQVP%d' % (STRATEGY_NAME, pindex)
+    elif pindex != 0:
+        raise IndexError('聚宽pindex越界: %s（尚未配置子组合）' % pindex)
+    return STRATEGY_NAME
+
+
+def _jq_scoped_records(kind, pindex=0):
+    # 原生第四参数按passorder的strategyName筛选，不能拿整个账户的最后一单代替。
+    if not STRATEGY_NAME:
+        raise ValueError('订单适配需要非空且独立的STRATEGY_NAME')
+    C = gvar._ctx
+    strategy_name = _jq_portfolio_strategy_name(C, pindex)
+    resolver = globals().get('_jq_portfolio_account_type')
+    account_type = resolver(C, pindex) if callable(resolver) else ACCOUNT_TYPE
+    if getattr(C, 'is_local_validation', False):
+        rows = get_trade_detail_data(ACCOUNT_ID, account_type, kind,
+                                     strategy_name, pindex)
+    else:
+        rows = get_trade_detail_data(ACCOUNT_ID, account_type, kind, strategy_name)
+    result = []
+    for row in rows:
+        if (hasattr(row, 'm_strAccountID') and str(row.m_strAccountID) != str(ACCOUNT_ID)
+                and not (getattr(C, 'do_back_test', False) is True
+                         and not getattr(C, 'is_local_validation', False)
+                         and row.m_strAccountID == '')):
+            raise ValueError('QMT返回了其他账户的订单/成交')
+        result.append(row)
+    return result
+
+
+def _jq_trade_snapshot(C, rows, scope):
+    # 已有客户端样本在回测中返回空成交编号。为不可变的成交快照分配适配层ID，
+    # 不冒充柜台ID；快照被回写/缩减时拒绝把累计成交误当成新增逐笔成交。
+    now, result, current = _jq_ticket_now(C), [], {}
+    for row in rows:
+        if (hasattr(row, 'm_strAccountID') and str(row.m_strAccountID) != str(ACCOUNT_ID)
+                and not (getattr(C, 'do_back_test', False) is True
+                         and not getattr(C, 'is_local_validation', False)
+                         and row.m_strAccountID == '')):
+            raise ValueError('成本跟踪收到其他账户的成交')
+        when = _jq_record_time(row, 'm_strTradeDate', 'm_strTradeTime')
+        if when > now:
+            continue
+        native_id = str(getattr(row, 'm_strTradeID', ''))
+        fingerprint = (when.strftime('%Y%m%d%H%M%S'), _jq_record_code(row),
+                       str(getattr(row, 'm_strOrderSysID', '')),
+                       str(getattr(row, 'm_strOrderRef', '')), int(row.m_nOffsetFlag),
+                       int(row.m_nVolume), float(row.m_dPrice))
+        day = when.strftime('%Y%m%d')
+        counts = current.setdefault(day, {})
+        if native_id and native_id not in ('0', '-1', 'None'):
+            key = ('qmt', str(row.m_strExchangeID), native_id)
+            if key in counts:
+                raise ValueError('QMT成交编号重复，不能覆盖成交记录')
+            counts[key] = fingerprint
+            trade_id = native_id
+        else:
+            digest = _jq_ticket_hash.sha256(repr(fingerprint).encode('utf-8')).hexdigest()[:24]
+            occurrence = sum(1 for key in counts if key[0] == 'snapshot' and key[1] == digest) + 1
+            key = ('snapshot', digest, occurrence)
+            counts[key] = fingerprint
+            trade_id = 'JQ_SNAPSHOT_%s_%s_%s' % (day, digest, occurrence)
+        result.append((when, (day,) + key, row, trade_id))
+    cache = _JQ_ORDER_STATE['trade_snapshots'].get(scope, {})
+    # 旧日记录可在柜台切日后消失；当日已观察成交不能被悄悄覆盖或删去。
+    for day in set(current) | {now.strftime('%Y%m%d')}:
+        for key, fingerprint in cache.get(day, {}).items():
+            if current.get(day, {}).get(key) != fingerprint:
+                raise _JQOrderUnconfirmed('QMT成交快照发生回写或缺失，不能稳定复刻逐笔成交')
+    _JQ_ORDER_STATE['trade_snapshots'][scope] = dict(cache, **current)
+    return result
+
+
+def _jq_basis_deals(C):
+    # 持仓均价属于整个账户，不能只统计本策略买入而漏掉其他策略的成交。
+    records = _jq_trade_snapshot(C, get_trade_detail_data(ACCOUNT_ID, ACCOUNT_TYPE, 'DEAL'), 'account')
+    return [(when, key, row) for when, key, row, _ in records]
+
+
+def _jq_opening_costs(C):
+    now = _jq_ticket_now(C)
+    rows = (C._r.metadata.get('opening_costs', []) if getattr(C, 'is_local_validation', False)
+            else globals().get('QMT_OPENING_COSTS', []))
+    selected = {}
+    for row in rows:
+        if 'account_id' not in row:
+            raise ValueError('期初均价快照必须声明account_id')
+        if str(row['account_id']) != str(ACCOUNT_ID):
+            continue
+        code = _jq_ticket_code(row['code'])
+        when = _jq_ticket_dt.datetime.strptime(str(row['asof_time']), '%Y%m%d%H%M%S')
+        # 原生当日成交列表不能证明跨日完整性，旧日成本不自动滚入今日。
+        if when.date() != now.date() or when > now:
+            continue
+        if code in selected and when == selected[code]['time']:
+            raise ValueError('同证券期初均价快照时点重复')
+        if code in selected and when < selected[code]['time']:
+            continue
+        if isinstance(row['quantity'], bool) or isinstance(row['avg_cost'], bool):
+            raise ValueError('期初数量/均价不能为布尔值')
+        quantity, average = int(row['quantity']), float(row['avg_cost'])
+        if quantity != float(row['quantity']) or quantity <= 0 or not _jq_ticket_math.isfinite(average) or average <= 0:
+            raise ValueError('期初数量须为正整数，均价须为有限正数')
+        selected[code] = {'quantity': quantity, 'average': average, 'time': when,
+                          'source': 'explicit_opening_snapshot'}
+        for field in ('init_time', 'transact_time'):
+            value = row.get(field)
+            moment = None if value is None else _jq_ticket_dt.datetime.strptime(str(value), '%Y%m%d%H%M%S')
+            if moment is not None and moment > when:
+                raise ValueError('期初持仓时间不能晚于其快照时点')
+            selected[code][field] = moment
+    return selected
+
+
+def _jq_sync_cost_basis(C):
+    records = _jq_basis_deals(C)
+    basis, seen = _JQ_ORDER_STATE['basis'], _JQ_ORDER_STATE['seen_deals']
+    opening, actual = {}, {}
+    if basis is None:
+        for row in get_trade_detail_data(ACCOUNT_ID, ACCOUNT_TYPE, 'POSITION'):
+            code = _jq_record_code(row)
+            if code in actual:
+                raise NotImplementedError('同证券多持仓明细的成本聚合尚未验证')
+            actual[code] = int(row.m_nVolume)
+        basis = {code: {'quantity': volume, 'average': None, 'time': _jq_ticket_now(C),
+                        'source': 'unverified_existing_position'}
+                 for code, volume in actual.items() if volume > 0}
+        seen = {key for _, key, _ in records}
+        opening = _jq_opening_costs(C)
+        for code, entry in opening.items():
+            basis[code] = entry
+            # 期初快照包含截至asof_time的成交，只重放其后当日已可见的成交。
+            seen.difference_update(key for when, key, row in records
+                                   if _jq_record_code(row) == code and when > entry['time'])
+    # 校验失败不能消耗成交编号或半更新均价，策略捕获异常后重查仍必须看到原问题。
+    basis = {code: dict(entry) for code, entry in basis.items()}
+    seen = set(seen)
+    groups = {}
+    for when, key, row in records:
+        if key not in seen:
+            groups.setdefault((_jq_record_code(row), when), []).append(row)
+            seen.add(key)
+    for (code, when), rows in sorted(groups.items(), key=lambda item: item[0][1]):
+        entry = basis.setdefault(code, {'quantity': 0, 'average': 0.0, 'time': when, 'source': 'account_deals'})
+        bought, sold, money = 0, 0, 0.0
+        for row in rows:
+            volume, price, direction = int(row.m_nVolume), float(row.m_dPrice), int(row.m_nOffsetFlag)
+            if volume <= 0 or not _jq_ticket_math.isfinite(price) or price <= 0 or direction not in (48, 49):
+                raise ValueError('成本跟踪收到无效股票/基金成交')
+            if direction == 48:
+                bought += volume
+                money += volume * price
+            else:
+                sold += volume
+        quantity = entry['quantity'] + bought - sold
+        if entry['quantity'] == 0 and bought and not sold:
+            entry['init_time'] = when
+        entry['transact_time'] = max(when, entry.get('transact_time') or when)
+        # 同秒混合买卖无可靠的逐笔先后证据；迟到回报也不能按当前顺序硬算均价。
+        if when < entry['time'] or (bought and sold) or quantity < 0:
+            entry['average'] = None
+            entry['source'] = 'unverified_trade_order'
+        elif bought and entry['average'] is not None:
+            entry['average'] = (entry['quantity'] * entry['average'] + money) / (entry['quantity'] + bought)
+        if entry['average'] is not None:
+            entry['source'] = ('opening_snapshot_and_deals' if entry.get('source') in
+                               ('explicit_opening_snapshot', 'opening_snapshot_and_deals') else 'account_deals')
+        entry['quantity'], entry['time'] = quantity, max(when, entry['time'])
+        if quantity == 0:
+            entry['average'] = 0.0
+            entry['source'] = 'verified_flat'
+    for code in opening:
+        if basis[code]['quantity'] != actual.get(code, 0):
+            raise ValueError('期初均价快照及当日成交不能核对实际持仓数量：' + code)
+    _JQ_ORDER_STATE['basis'], _JQ_ORDER_STATE['seen_deals'] = basis, seen
+
+
+def _jq_pre_order_cost(C, code):
+    _jq_sync_cost_basis(C)
+    positions = get_trade_detail_data(ACCOUNT_ID, ACCOUNT_TYPE, 'POSITION')
+    actual = sum(int(row.m_nVolume) for row in positions if _jq_record_code(row) == code)
+    basis = _JQ_ORDER_STATE['basis'].get(code, {'quantity': 0, 'average': 0.0})
+    # 送转、手工持仓调整、缺成交或回报尚不同步时均不返回貌似正确的成本。
+    return basis['average'] if actual == basis['quantity'] else None
+
+
+class _JQOrderTicket:
+    def __init__(self, C, code, is_buy, remark, before_ids, submitted, expected_amount=None,
+                 pindex=0):
+        self._C, self._code, self._is_buy = C, code, bool(is_buy)
+        self._pindex = pindex
+        self._remark, self._before_ids, self._submitted = remark, set(before_ids), submitted
+        self._native_id = ''
+        self._expected_amount = expected_amount
+        self._pre_average = None
+        self.pending_reason = '尚未收到可唯一对应的QMT委托回报'
+
+    def _matches(self, row):
+        if _jq_record_code(row) != self._code:
+            return False
+        if int(row.m_nOffsetFlag) != (48 if self._is_buy else 49):
+            return False
+        if self._expected_amount is not None and int(row.m_nVolumeTotalOriginal) != self._expected_amount:
+            return False
+        inserted = _jq_record_time(row, 'm_strInsertDate', 'm_strInsertTime')
+        # 报单时延可以跨秒，不能跨到之前交易日或读取未来回报。
+        return (inserted.date() == self._submitted.date() and
+                self._submitted <= inserted <= _jq_ticket_now(self._C))
+
+    def _refresh(self, rows=None):
+        rows = _jq_scoped_records('ORDER', self._pindex) if rows is None else rows
+        if self._native_id:
+            candidates = [row for row in rows if str(row.m_strOrderSysID) == self._native_id
+                          and self._matches(row)]
+        else:
+            claimed = {ticket._native_id for ticket in _JQ_ORDER_STATE['tickets'] if ticket is not self
+                       and ticket._submitted.date() == self._submitted.date()}
+            fresh = [row for row in rows if str(row.m_strOrderSysID) not in self._before_ids
+                     and str(row.m_strOrderSysID) not in claimed and self._matches(row)]
+            candidates = [row for row in fresh if str(getattr(row, 'm_strRemark', '')) == self._remark]
+            if not candidates:
+                # 部分QMT回测不回传备注。只接受按策略筛选后的唯一新增订单；
+                # 同方向存在另一待确认提交时，不用先后顺序猜测哪笔是自己的。
+                competitors = [ticket for ticket in _JQ_ORDER_STATE['tickets']
+                               if ticket is not self and not ticket._native_id
+                               and ticket._code == self._code and ticket._is_buy == self._is_buy
+                               and ticket._submitted.date() == self._submitted.date()]
+                if not competitors:
+                    candidates = [row for row in fresh if not str(getattr(row, 'm_strRemark', ''))]
+        if len(candidates) != 1:
+            self.pending_reason = 'QMT委托归属待确认：匹配到%s条回报，禁止猜测委托号' % len(candidates)
+            return None
+        row = candidates[0]
+        native_id = str(row.m_strOrderSysID)
+        if not native_id or native_id in ('-1', '0', 'None'):
+            self.pending_reason = 'QMT尚未生成有效委托号'
+            return None
+        self._native_id, self.pending_reason = native_id, ''
+        return row
+
+    def _require(self):
+        row = self._refresh()
+        if row is None:
+            raise _JQOrderUnconfirmed(self.pending_reason)
+        return row
+
+    @property
+    def confirmed(self):
+        return self._refresh() is not None
+
+    def __bool__(self):
+        self._require()  # 未确认不能把对象存在误当作委托已接受。
+        return True
+
+    @property
+    def order_id(self):
+        self._require()
+        return self._native_id
+
+    @property
+    def security(self):
+        return self._code.replace('.SH', '.XSHG').replace('.SZ', '.XSHE')
+
+    @property
+    def is_buy(self):
+        return self._is_buy
+
+    @property
+    def side(self):
+        return 'long'
+
+    @property
+    def action(self):
+        return 'open' if self.is_buy else 'close'
+
+    @property
+    def add_time(self):
+        row = self._require()
+        return _jq_record_time(row, 'm_strInsertDate', 'm_strInsertTime')
+
+    @property
+    def amount(self):
+        amount = int(self._require().m_nVolumeTotalOriginal)
+        if amount <= 0:
+            raise _JQOrderUnconfirmed('QMT尚未返回有效委托股数；不能把金额或0当作股数')
+        return amount
+
+    @property
+    def filled(self):
+        value = int(self._require().m_nVolumeTraded)
+        if value < 0:
+            raise ValueError('QMT成交数量不能为负数')
+        return value
+
+    @property
+    def price(self):
+        row = self._require()
+        if int(row.m_nVolumeTraded) == 0:
+            return 0.0
+        value = float(row.m_dTradedPrice)
+        if not _jq_ticket_math.isfinite(value) or value <= 0:
+            raise ValueError('QMT缺少有效的实际成交均价，不能使用限价或最新价替代')
+        return value
+
+    @property
+    def avg_cost(self):
+        if self.is_buy:
+            return self.price
+        if self._pre_average is None:
+            raise NotImplementedError('卖出前均价来源不完整；QMT摊薄成本不能直接替代聚宽avg_cost')
+        return self._pre_average
+
+    @property
+    def status(self):
+        row = self._require()
+        state = int(row.m_nOrderStatus)
+        mapping = {49: OrderStatus.open, 50: OrderStatus.open,
+                   51: OrderStatus.pending_cancel, 52: OrderStatus.pending_cancel,
+                   53: OrderStatus.canceled, 54: OrderStatus.canceled,
+                   55: OrderStatus.filled, 56: OrderStatus.held, 57: OrderStatus.rejected}
+        if state not in mapping:
+            raise ValueError('未识别QMT委托状态：%s，不能冒充已成交' % state)
+        if state == 56 and (int(row.m_nVolumeTotalOriginal) <= 0 or
+                            int(row.m_nVolumeTraded) != int(row.m_nVolumeTotalOriginal)):
+            raise ValueError('QMT全部成交状态与委托/成交数量不一致')
+        return mapping[state]
+
+
+def _jq_prepare_ticket(C, security, is_buy, expected_amount=None, pindex=0):
+    code = _jq_ticket_code(security)
+    average = _jq_pre_order_cost(C, code)
+    rows = _jq_scoped_records('ORDER', pindex)
+    _JQ_ORDER_STATE['sequence'] += 1
+    submitted = _jq_ticket_now(C)
+    configs = getattr(C, '_jq_subportfolio_configs', ())
+    if configs and len(configs) > 1 and not getattr(C, 'is_local_validation', False):
+        remark_prefix = 'JQVP%d' % pindex
+    else:
+        remark_prefix = 'JQ'
+    remark = '%s_%s_%s' % (remark_prefix, submitted.strftime('%Y%m%d%H%M%S'),
+                           _JQ_ORDER_STATE['sequence'])
+    ticket = _JQOrderTicket(C, code, is_buy, remark,
+                            [str(row.m_strOrderSysID) for row in rows], submitted,
+                            expected_amount, pindex)
+    ticket._pre_average = average
+    _JQ_ORDER_STATE['tickets'].append(ticket)
+    return ticket
+
+
+def _jq_submitted_ticket(ticket):
+    _jq_sync_cost_basis(ticket._C)
+    row = ticket._refresh()
+    # 已确认零成交拒单与聚宽创建失败相同返回None；保留在get_orders审计记录里。
+    if row is not None and int(row.m_nOrderStatus) == 57 and int(row.m_nVolumeTraded) == 0:
+        return None
+    return ticket
+
+
+def _jq_require_created_order(ticket):
+    if ticket is not None:
+        ticket._require()
+    return ticket
+
+
+def _jq_get_orders(C, order_id=None, security=None, status=None):
+    rows = _jq_scoped_records('ORDER')
+    today, now = _jq_ticket_now(C).date(), _jq_ticket_now(C)
+    tickets = [ticket for ticket in _JQ_ORDER_STATE['tickets'] if ticket._submitted.date() == today]
+    for ticket in tickets:
+        if ticket._refresh(rows) is None:
+            raise _JQOrderUnconfirmed(ticket.pending_reason)
+    # 重启后的同策略当日订单也可查询；不接管其他strategyName的订单。
+    known = {ticket._native_id for ticket in tickets}
+    for row in rows:
+        inserted = _jq_record_time(row, 'm_strInsertDate', 'm_strInsertTime')
+        if inserted.date() != today or inserted > now or str(row.m_strOrderSysID) in known:
+            continue
+        direction = int(row.m_nOffsetFlag)
+        if direction not in (48, 49):
+            raise NotImplementedError('聚宽订单适配只支持股票/基金买卖')
+        ticket = _JQOrderTicket(C, _jq_record_code(row), direction == 48, '', set(), inserted)
+        ticket._native_id = str(row.m_strOrderSysID)
+        _JQ_ORDER_STATE['tickets'].append(ticket)
+        tickets.append(ticket)
+        known.add(ticket._native_id)
+    result = {}
+    for ticket in tickets:
+        if order_id is not None and ticket.order_id != str(order_id):
+            continue
+        if security is not None and ticket._code != _jq_ticket_code(security):
+            continue
+        if status is not None and ticket.status != status:
+            continue
+        result[ticket.order_id] = ticket
+    return result
+
+
+def _jq_get_open_orders(C):
+    unfinished = (OrderStatus.new, OrderStatus.open, OrderStatus.filled, OrderStatus.pending_cancel)
+    return {key: ticket for key, ticket in _jq_get_orders(C).items() if ticket.status in unfinished}
+
+
+class _JQTrade:
+    def __init__(self, row, trade_id):
+        self.time = _jq_record_time(row, 'm_strTradeDate', 'm_strTradeTime')
+        self.amount, self.price = int(row.m_nVolume), float(row.m_dPrice)
+        self.trade_id, self._native_order_id = trade_id, str(getattr(row, 'm_strOrderSysID', ''))
+        self.native_trade_id = str(getattr(row, 'm_strTradeID', ''))
+        self.trade_id_source = 'qmt' if self.native_trade_id not in ('', '0', '-1', 'None') else 'adapter_snapshot'
+        self.security = _jq_record_code(row).replace('.SH', '.XSHG').replace('.SZ', '.XSHE')
+        if self.amount <= 0 or not _jq_ticket_math.isfinite(self.price) or self.price <= 0:
+            raise ValueError('QMT成交回报包含无效数量或价格')
+
+    @property
+    def order_id(self):
+        if self._native_order_id in ('', '0', '-1', 'None'):
+            raise _JQOrderUnconfirmed('QMT成交未回传委托号，不能用成交快照ID冒充委托号')
+        return self._native_order_id
+
+
+def _jq_get_trades(C):
+    result, now = {}, _jq_ticket_now(C)
+    for when, _, row, trade_id in _jq_trade_snapshot(C, _jq_scoped_records('DEAL'), 'strategy'):
+        if when.date() != now.date() or when > now:
+            continue
+        trade = _JQTrade(row, trade_id)
+        if not trade.trade_id or trade.trade_id in result:
+            raise ValueError('QMT成交编号缺失或重复，不能覆盖成交记录')
+        result[trade.trade_id] = trade
+    return result
+
+
+def _jq_order_adapter_report():
+    return {'tickets': [
+        {'security': ticket.security, 'submitted': ticket._submitted.strftime('%Y%m%d%H%M%S'),
+         'native_id': ticket._native_id or None, 'pending_reason': ticket.pending_reason,
+         'matched_at_last_query': bool(ticket._native_id and not ticket.pending_reason),
+         'pre_order_average': ticket._pre_average}
+        for ticket in _JQ_ORDER_STATE['tickets']],
+        'scope': '本次运行及按strategyName查询的委托；不是柜台异步时延等价证明',
+        'cost_basis': {code: {'quantity': entry['quantity'], 'average': entry['average'],
+                             'source': entry.get('source', 'unknown')}
+                       for code, entry in (_JQ_ORDER_STATE['basis'] or {}).items()}}

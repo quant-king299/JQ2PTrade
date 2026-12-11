@@ -40,5 +40,10 @@ api_docs/
 大QMT代码/
 回测结果/ETF热门主题轮动_EasyXT回测_交易记录.csv
 回测结果/ETF热门主题轮动_EasyXT回测_每日持仓.csv
-转换输入/知识星球_ETF热门主题轮动_MiniQMT.py
 converters/test_easyxt_to_daqmt.py
+
+# 转换输入（用户/星球策略源文件，仅本地）
+转换输入/
+
+# 修复前的备份文件
+converters/*.before_*

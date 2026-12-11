@@ -1,0 +1,129 @@
+# 持仓视图不把QMT摊薄成本冒充聚宽买入均价；保存的视图也重新读取真实回报。
+def _jq_position_rows(pindex=0, C=None):
+    C = C or gvar._ctx
+    if getattr(C, 'is_local_validation', False):
+        account_type = 'FUTURE' if _jq_is_future_portfolio(C, pindex) else 'STOCK'
+        rows = C.get_trade_detail_data(ACCOUNT_ID, account_type, 'POSITION', pindex=pindex)
+    else:
+        if len(getattr(C, '_jq_subportfolio_configs', ())) > 1:
+            rows = _jq_native_virtual_position_rows(C, pindex)
+        else:
+            if pindex != 0:
+                raise NotImplementedError('QMT原生账户接口没有聚宽虚拟子组合pindex路由')
+            rows = get_trade_detail_data(ACCOUNT_ID, ACCOUNT_TYPE, 'POSITION')
+    for row in rows:
+        if (hasattr(row, 'm_strAccountID') and str(row.m_strAccountID) != str(ACCOUNT_ID)
+                and not (getattr(C, 'do_back_test', False) is True
+                         and not getattr(C, 'is_local_validation', False)
+                         and row.m_strAccountID == '')):
+            raise ValueError('持仓查询返回其他账户数据')
+    return rows
+
+
+class _JQPositionView:
+    def __init__(self, C, code, pindex=0):
+        self._C, self._code = C, _jq_native_code(code)
+        self.pindex = pindex
+        self.security = _jq_source_code(code)
+        self.side = 'long'
+
+    def _raw(self):
+        rows = [row for row in _jq_position_rows(self.pindex, self._C)
+                if _jq_record_code(row) == self._code]
+        if len(rows) > 1:
+            raise NotImplementedError('同证券存在多持仓明细，尚未验证聚合口径')
+        return rows[0] if rows else None
+
+    def _quantities(self, row):
+        if row is None:
+            return 0, 0, 0
+        if not hasattr(row, 'm_nFrozenVolume'):
+            raise NotImplementedError('缺少持仓冻结量，不能把T+1不可卖数量冒充挂单冻结')
+        total, locked, available = int(row.m_nVolume), int(row.m_nFrozenVolume), int(row.m_nCanUseVolume)
+        if min(total, locked, available) < 0 or locked > total or available > total - locked:
+            raise ValueError('持仓数量/冻结量/可卖数量不一致')
+        return total, locked, available
+
+    @property
+    def total_amount(self):
+        total, locked, _ = self._quantities(self._raw())
+        return total - locked
+
+    @property
+    def locked_amount(self):
+        return self._quantities(self._raw())[1]
+
+    @property
+    def closeable_amount(self):
+        return self._quantities(self._raw())[2]
+
+    @property
+    def amount(self):
+        return self.closeable_amount  # 聚宽已弃用别名，不是总持仓。
+
+    @property
+    def sellable_amount(self):
+        return self.closeable_amount
+
+    @property
+    def avg_cost(self):
+        row = self._raw()
+        if row is None or int(row.m_nVolume) == 0:
+            return 0.0
+        if hasattr(row, 'm_dVirtualAvgCost'):
+            return float(row.m_dVirtualAvgCost)
+        value = _jq_pre_order_cost(self._C, self._code)
+        if value is None:
+            raise NotImplementedError('聚宽持仓均价来源不完整，不能用QMT摊薄m_dOpenPrice代替')
+        return float(value)
+
+    def _price(self, row):
+        if row is None or int(row.m_nVolume) == 0:
+            return 0.0
+        value = getattr(row, 'm_dMarketValue', getattr(row, 'm_dInstrumentValue', None))
+        if value is None:
+            raise NotImplementedError('缺少实际持仓市值，不能用成本冒充当前价')
+        price = float(value) / int(row.m_nVolume)
+        if not _jq_order_math.isfinite(price) or price <= 0:
+            raise ValueError('有持仓但没有有效价格/市值，不返回假0价格')
+        return price
+
+    @property
+    def price(self):
+        return self._price(self._raw())
+
+    @property
+    def value(self):
+        row = self._raw()
+        total, locked, _ = self._quantities(row)
+        return self._price(row) * (total - locked)
+
+    def _time(self, field):
+        row = self._raw()
+        if row is None or int(row.m_nVolume) == 0:
+            return None
+        _jq_sync_cost_basis(self._C)
+        entry = (_JQ_ORDER_STATE['basis'] or {}).get(self._code, {})
+        if entry.get('quantity') != int(row.m_nVolume) or entry.get(field) is None:
+            raise NotImplementedError('缺少聚宽持仓%s的可靠来源，不使用无效股票开仓日期' % field)
+        return entry[field]
+
+    @property
+    def init_time(self):
+        return self._time('init_time')
+
+    @property
+    def transact_time(self):
+        return self._time('transact_time')
+
+
+def _jq_positions(C, pindex=0):
+    result, seen = _JQPositionMap(C), set()
+    for row in _jq_position_rows(pindex, C):
+        code = _jq_record_code(row)
+        if code in seen:
+            raise NotImplementedError('同证券存在多持仓明细，尚未验证聚合口径')
+        seen.add(code)
+        if int(row.m_nVolume) > 0:
+            result[_jq_source_code(code)] = _JQPositionView(C, code, pindex)
+    return result

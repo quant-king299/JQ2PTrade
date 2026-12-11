@@ -15,7 +15,7 @@ from typing import Dict, List, Optional, Tuple
 class EasyXTToDaQmtConverter:
     """将函数式 MiniQMT / EasyXT 策略转换为大QMT内置Python代码。"""
 
-    VERSION = "1.0.0"
+    VERSION = "1.1.0"
 
     def __init__(self, account_id: str = "请填写资金账号", verbose: bool = True):
         self.account_id = account_id
@@ -33,6 +33,8 @@ class EasyXTToDaQmtConverter:
         body = self._remove_path_bootstrap(body)
 
         warnings = list(analysis["warnings"])
+        warnings.append('委托兼容返回值不代表成交或柜台订单号；依赖异步回报的策略需单独迁移。')
+        warnings.append('行情订阅按handlebar适配，不等价于逐笔回调；日内信号、时区及外部数据时间需人工审计。')
         if analysis["class_strategies"] and not analysis["has_native_handlebar"]:
             warnings.append(
                 "检测到类式策略；将注入大QMT API和账户，并由handlebar调度策略方法。"
@@ -52,6 +54,7 @@ class EasyXTToDaQmtConverter:
         # 转换器本身必须保证输出至少语法有效。
         compile(result, "<easyxt_to_daqmt>", "exec")
         self.report = {
+            "converter_version": self.VERSION,
             "source_kind": analysis["source_kind"],
             "native_events": analysis["native_events"],
             "runtime_callback": analysis["runtime_callback"],
@@ -60,8 +63,8 @@ class EasyXTToDaQmtConverter:
             "warnings": warnings,
             "supported": [
                 "EasyXT行情/板块/交易日/财务数据",
-                "EasyXT账户/持仓/委托/成交/买卖/撤单",
-                "xtdata历史行情/全推/板块/交易日/财务数据",
+                "EasyXT账户/持仓/委托/成交查询及买卖；撤单需人工迁移",
+                "xtdata历史行情/事件式订阅适配/板块/交易日/财务数据",
                 "XtQuantTrader下单与查询",
                 "订阅回调转handlebar事件",
             ],
@@ -69,8 +72,9 @@ class EasyXTToDaQmtConverter:
         if output_file:
             # The generated header declares GBK because QMT loads strategy
             # files using that encoding.  The file bytes must match it.
-            with open(output_file, "w", encoding="gbk", errors="strict") as file_obj:
-                file_obj.write(result)
+            payload = result.encode('gbk', errors='strict')
+            with open(output_file, "wb") as file_obj:
+                file_obj.write(payload)
         if self.verbose:
             self._print_report()
         return result
@@ -94,6 +98,8 @@ class EasyXTToDaQmtConverter:
         imports = []
         for node in tree.body:
             if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef)):
+                if isinstance(node, ast.AsyncFunctionDef):
+                    raise ValueError('异步函数需先迁移为同步大QMT事件函数：%s' % node.name)
                 functions[node.name] = [arg.arg for arg in node.args.args]
             elif isinstance(node, ast.ClassDef):
                 base_names = [self._node_name(base) for base in node.bases]
@@ -174,6 +180,47 @@ class EasyXTToDaQmtConverter:
         return None
 
     def _remove_external_imports(self, source: str) -> str:
+        # Replace imports as AST nodes: preserve aliases, mixed imports,
+        # multiline imports and nonempty nested blocks.
+        modules = {'easy_xt': 'easy_xt', 'xtquant.xtdata': 'xtdata',
+                   'xtquant.xtconstant': 'xtconstant', 'xtquant.xttype': 'xt_type'}
+        names = {'EasyXT': 'EasyXT', 'get_api': 'get_api', 'xtdata': 'xtdata',
+                 'xtconstant': 'xtconstant', 'XtQuantTrader': 'XtQuantTrader',
+                 'StockAccount': 'StockAccount', 'BaseStrategy': 'BaseStrategy'}
+        lines = source.splitlines(True)
+        edits = []
+        for node in ast.walk(ast.parse(source)):
+            if not isinstance(node, (ast.Import, ast.ImportFrom)):
+                continue
+            replacements = []
+            changed = False
+            for alias in node.names:
+                module = node.module if isinstance(node, ast.ImportFrom) else alias.name
+                external = module == 'easy_xt' or module.startswith('easy_xt.') or module == 'xtquant' or module.startswith('xtquant.')
+                if not external:
+                    statement = ast.ImportFrom(module=node.module, names=[alias], level=node.level) if isinstance(node, ast.ImportFrom) else ast.Import(names=[alias])
+                    replacements.append(ast.unparse(statement))
+                    continue
+                changed = True
+                if isinstance(node, ast.Import) and alias.name.startswith('xtquant.') and not alias.asname:
+                    raise ValueError('限定模块导入请指定别名，例如 import xtquant.xtdata as xtdata')
+                target = names.get(alias.name) if isinstance(node, ast.ImportFrom) else modules.get(alias.name)
+                if target is None:
+                    raise ValueError('暂不支持导入 %s / %s；请先迁移该依赖' % (module, alias.name))
+                bound = alias.asname or alias.name.split('.')[0]
+                if bound != target:
+                    replacements.append('%s = %s' % (bound, target))
+            if changed:
+                # Whole-line rewriting is unsafe for semicolon statements.
+                segment = ast.get_source_segment(source, node) or ''
+                if ';' in lines[node.lineno - 1]:
+                    raise ValueError('外部导入请独占一行：%s' % segment)
+                indent = ' ' * node.col_offset
+                text = '\n'.join(indent + item for item in (replacements or ['pass'])) + '\n'
+                edits.append((node.lineno - 1, node.end_lineno, text))
+        for start, end, text in sorted(edits, reverse=True):
+            lines[start:end] = [text]
+        source = ''.join(lines)
         patterns = [
             r"^[ \t]*import[ \t]+easy_xt(?:\.[\w.]+)?(?:[ \t]+as[ \t]+\w+)?[ \t]*\n",
             r"^[ \t]*from[ \t]+easy_xt(?:\.[\w.]+)?[ \t]+import[ \t]+.*\n",
@@ -213,23 +260,52 @@ class EasyXTToDaQmtConverter:
         return has_name and has_main
 
     def _rewrite_constructors(self, source: str) -> str:
-        replacements = [
-            (r"\beasy_xt\.get_api\s*\(\s*\)", "get_api()"),
-            (r"\bEasyXT\s*\(\s*\)", "_EasyXTCompat()"),
-            (r"\beasy_xt\.EasyXT\s*\(\s*\)", "_EasyXTCompat()"),
-            (r"\bXtQuantTrader\s*\(", "_XtTraderCompat("),
-            (r"\bStockAccount\s*\(", "_StockAccountCompat("),
-        ]
-        for pattern, replacement in replacements:
-            source = re.sub(pattern, replacement, source)
-        return source
+        return self._rewrite_call_targets(source, {
+            'easy_xt.get_api': 'get_api', 'EasyXT': '_EasyXTCompat',
+            'easy_xt.EasyXT': '_EasyXTCompat', 'XtQuantTrader': '_XtTraderCompat',
+            'StockAccount': '_StockAccountCompat',
+        })
+
+    @staticmethod
+    def _rewrite_call_targets(source: str, targets: Dict[str, str], empty_only=False) -> str:
+        # AST positions count UTF-8 bytes.  Patch only function expressions,
+        # preserving source formatting, comments, and string literals.
+        lines = source.splitlines(True)
+        changes = []
+        for node in ast.walk(ast.parse(source)):
+            if isinstance(node, ast.Call):
+                if empty_only and (node.args or node.keywords):
+                    continue
+                replacement = targets.get(EasyXTToDaQmtConverter._node_name(node.func))
+                if replacement and node.func.lineno == node.func.end_lineno:
+                    changes.append((node.func.lineno - 1, node.func.col_offset,
+                                    node.func.end_col_offset, replacement))
+        for line, start, end, replacement in sorted(changes, reverse=True):
+            raw = lines[line].encode('utf-8')
+            lines[line] = (raw[:start] + replacement.encode('utf-8') + raw[end:]).decode('utf-8')
+        return ''.join(lines)
 
     @staticmethod
     def _rewrite_clock(source: str) -> str:
         # 回测时必须使用ContextInfo所在K线时间；实盘会自动回退系统时间。
-        source = re.sub(r"\bdatetime\.now\s*\(\s*\)", "_easyxt_now()", source)
-        source = re.sub(r"\bdatetime\.today\s*\(\s*\)", "_easyxt_now()", source)
-        return source
+        targets = {
+            'datetime.now': '_easyxt_now', 'datetime.today': '_easyxt_now',
+            'datetime.datetime.now': '_easyxt_now', 'datetime.datetime.today': '_easyxt_now',
+        }
+        for node in ast.walk(ast.parse(source)):
+            if isinstance(node, ast.Import):
+                for alias in node.names:
+                    if alias.name == 'datetime':
+                        name = alias.asname or 'datetime'
+                        for method in ('now', 'today'):
+                            targets[name + '.datetime.' + method] = '_easyxt_now'
+            elif isinstance(node, ast.ImportFrom) and node.module == 'datetime':
+                for alias in node.names:
+                    if alias.name == 'datetime':
+                        name = alias.asname or 'datetime'
+                        for method in ('now', 'today'):
+                            targets[name + '.' + method] = '_easyxt_now'
+        return EasyXTToDaQmtConverter._rewrite_call_targets(source, targets, empty_only=True)
 
     @staticmethod
     def _rename_native_events(source: str, analysis: Dict) -> str:
@@ -315,6 +391,8 @@ class EasyXTToDaQmtConverter:
             def handlebar(ContextInfo):
                 global _EASYXT_HANDLEBAR_SEEN
                 _easyxt_bind(ContextInfo)
+                if not getattr(ContextInfo, 'do_back_test', False) and not ContextInfo.is_last_bar():
+                    return
                 _EASYXT_STATS['bars'] += 1
                 if not _EASYXT_HANDLEBAR_SEEN:
                     _EASYXT_HANDLEBAR_SEEN = True
@@ -333,6 +411,8 @@ class EasyXTToDaQmtConverter:
     def _callback_call(name: str, params: List[str], init_mode: bool) -> str:
         if not params:
             return "%s()" % name
+        if len(params) > 1:
+            raise ValueError('回调 %s 有多个参数，无法自动推断绑定；请封装为单参数或无参数函数' % name)
         first = params[0].lower()
         if first in ("context", "contextinfo", "ctx", "c"):
             arg = "ContextInfo"
@@ -421,7 +501,8 @@ def _easyxt_now():
                 text = timetag_to_datetime(tag, '%Y%m%d')
                 return _easyxt_datetime.datetime.strptime(str(text), '%Y%m%d')
             except Exception:
-                pass
+                if getattr(_EASYXT_CONTEXT, 'do_back_test', False):
+                    raise RuntimeError('无法解析回测K线时间，停止执行以避免使用系统时间')
     return _easyxt_datetime.datetime.now()
 
 
@@ -452,6 +533,10 @@ def _easyxt_context_required():
 def _easyxt_market_data(codes, fields=None, period='1d', start='', end='', count=-1,
                         adjust='front', fill_data=True):
     context = _easyxt_context_required()
+    if getattr(context, 'do_back_test', False):
+        bar_end = _easyxt_date(_easyxt_now())
+        if not end or _easyxt_date(end) > bar_end:
+            end = bar_end
     return context.get_market_data_ex(
         fields=list(fields or ['open', 'high', 'low', 'close', 'volume', 'amount']),
         stock_code=_easyxt_codes(codes), period=period,
@@ -503,12 +588,23 @@ def _easyxt_submit(side, account_id, code, volume, price=0, price_type='market',
                     strategy_name=STRATEGY_NAME, remark=''):
     global _EASYXT_ORDER_SEQUENCE
     context = _easyxt_context_required()
-    side_value = 23 if side in (23, 'buy', 'BUY', _Constants.STOCK_BUY) else 24
+    if side in (23, 'buy', 'BUY', _Constants.STOCK_BUY):
+        side_value = 23
+    elif side in (24, 'sell', 'SELL', _Constants.STOCK_SELL):
+        side_value = 24
+    else:
+        raise ValueError('不支持的买卖方向: %s' % side)
     if price_type in ('limit', '限价', 11, _Constants.FIX_PRICE):
         qmt_price_type, qmt_price = 11, float(price or 0)
-    else:
+    elif price_type in ('market', '市价', 14, 5):
         qmt_price_type, qmt_price = 14, -1
+        if price_type == 5:
+            qmt_price_type = 5
+    else:
+        raise ValueError('报价类型需要显式迁移: %s' % price_type)
     volume = int(float(volume or 0))
+    if qmt_price_type == 11 and qmt_price <= 0:
+        raise ValueError('限价委托价格必须大于0')
     if volume <= 0:
         print('[转换策略] 跳过0股委托: %s' % code)
         return None
@@ -516,7 +612,9 @@ def _easyxt_submit(side, account_id, code, volume, price=0, price_type='market',
                     qmt_price_type, qmt_price, volume, strategy_name,
                     0 if getattr(context, 'do_back_test', False) else 1,
                     remark or ('EASYXT_%s_%s' % (side_value, code)), context)
-    # 内置回测中passorder常返回0但委托已进入撮合，返回本地序号保持MiniQMT调用语义。
+    # A local request token is only a submission marker, never a broker ID.
+    if isinstance(raw, (int, float)) and raw < 0:
+        return raw
     _EASYXT_ORDER_SEQUENCE += 1
     if side_value == 23:
         _EASYXT_STATS['buy_orders'] += 1
@@ -690,7 +788,11 @@ class _EasyXTCompat(object):
     subscribe_whole = subscribe
 
     def unsubscribe(self, seq_id):
-        return True
+        if isinstance(seq_id, int) and 1 <= seq_id <= len(_EASYXT_SUBSCRIPTIONS):
+            codes, period, callback = _EASYXT_SUBSCRIPTIONS[seq_id - 1]
+            _EASYXT_SUBSCRIPTIONS[seq_id - 1] = (codes, period, None)
+            return True
+        return False
 
     def run_forever(self, *args, **kwargs):
         return None
@@ -779,10 +881,7 @@ class _EasyXTCompat(object):
         return pd.DataFrame(rows)
 
     def cancel_order(self, account_id, order_id):
-        try:
-            return cancel_task(order_id, account_id, _easyxt_context_required())
-        except Exception:
-            return False
+        raise NotImplementedError('MiniQMT订单号不能直接作为大QMT任务号撤单；请迁移原生撤单接口')
 
 
 class _XtDataCompat(object):
@@ -816,7 +915,7 @@ class _XtDataCompat(object):
         return api.subscribe(code_list, 'tick', callback)
 
     def unsubscribe_quote(self, seq_id):
-        return True
+        return api.unsubscribe(seq_id)
 
     def download_history_data(self, *args, **kwargs):
         return api.download_data(*args, **kwargs)
@@ -849,7 +948,9 @@ class _XtTraderCompat(object):
                     order_volume=0, price_type=14, price=0, strategy_name='',
                     order_remark='', *args, **kwargs):
         account_id = getattr(account, 'account_id', account or ACCOUNT_ID)
-        price_kind = 'limit' if price_type == 11 else 'market'
+        if price_type not in (11, 5, 14):
+            raise ValueError('MiniQMT报价类型%s未建立大QMT映射' % price_type)
+        price_kind = price_type
         return _easyxt_submit(order_type, account_id, stock_code, order_volume,
                               price, price_kind, strategy_name or STRATEGY_NAME, order_remark)
 
@@ -876,7 +977,7 @@ class _XtTraderCompat(object):
         return api.cancel_order(getattr(account, 'account_id', account), order_id)
 
     def register_callback(self, callback):
-        return None
+        raise NotImplementedError('XtQuantTrader异步回报需迁移为大QMT原生委托/成交回调')
 
     def run_forever(self):
         return None

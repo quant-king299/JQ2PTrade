@@ -1,0 +1,450 @@
+#encoding:gbk
+# 内置QMT回测验证适配层：不读写文件，不访问外部网络，不使用Tushare。
+import datetime as _dt
+import datetime
+import math
+import time as _clock
+import numpy as np
+import pandas as pd
+
+ACCOUNT_ID = 'LOCAL_SIM'  # 请按目标终端回测要求填写；本版禁止实盘下单
+# 回测日期集中配置：代码优先于界面；结束时间不包含其后的交易日。
+BACKTEST_START = '2026-03-10 00:00:00'
+BACKTEST_END = '2026-04-10 00:00:00'
+AUTO_DOWNLOAD_HISTORY = True
+MINUTE_DOWNLOAD_LOOKBACK_DAYS = 365  # 按本终端补数能力配置；仅限制下载，不限制已有本地历史
+HISTORY_WAIT_SECONDS = 120  # 等待本地数据落地的总时限；单次原生接口阻塞不受此值控制
+HISTORY_POLL_SECONDS = 2
+# 生成器按真实策略指定证券和预热窗口；仅使用QMT原生下载，无requests/xtquant依赖。
+HISTORY_REQUIREMENTS = __HISTORY_REQUIREMENTS__
+_C = None
+_SCHEDULE = []
+_FIRED = set()
+_LAST_DAY = None
+_UNIVERSE = []
+_SETTINGS = {}
+_INITIALIZING = False
+
+
+class _State:
+    pass
+
+
+g = _State()
+
+
+def _code(value):
+    return value.replace('.XSHG', '.SH').replace('.XSHE', '.SZ')
+
+
+def _jqcode(value):
+    return value.replace('.SH', '.XSHG').replace('.SZ', '.XSHE')
+
+
+def _stamp(value):
+    if isinstance(value, (_dt.datetime, _dt.date)):
+        return value.strftime('%Y%m%d%H%M%S') if isinstance(value, _dt.datetime) else value.strftime('%Y%m%d')
+    return str(value or '').replace('-', '').replace(':', '').replace(' ', '')
+
+
+def _now():
+    if _INITIALIZING:
+        start = _stamp(getattr(_C, 'start', ''))
+        if start:
+            if len(start) == 8:
+                return _dt.datetime.strptime(start, '%Y%m%d')
+            return _dt.datetime.strptime(start[:14], '%Y%m%d%H%M%S')
+    text = timetag_to_datetime(_C.get_bar_timetag(_C.barpos), '%Y%m%d%H%M%S')
+    return _dt.datetime.strptime(str(text), '%Y%m%d%H%M%S')
+
+
+def _previous_day():
+    today = _now().date()
+    started = _clock.perf_counter()
+    print('[日历请求] 查询前一交易日，当前日期', today)
+    dates = _C.get_trading_dates('SH', (today - _dt.timedelta(days=40)).strftime('%Y%m%d'),
+                                 (today - _dt.timedelta(days=1)).strftime('%Y%m%d'), -1)
+    print('[日历返回] 耗时%.3f秒' % (_clock.perf_counter() - started))
+    parsed = []
+    for item in dates:
+        text = _stamp(item)
+        if len(text) == 8:
+            parsed.append(_dt.datetime.strptime(text, '%Y%m%d').date())
+        elif len(text) == 13 and text.isdigit():
+            parsed.append(_dt.datetime.strptime(timetag_to_datetime(int(text), '%Y%m%d'), '%Y%m%d').date())
+        elif len(text) >= 14:
+            parsed.append(_dt.datetime.strptime(text[:8], '%Y%m%d').date())
+    parsed = [day for day in parsed if day < today]
+    if not parsed:
+        raise ValueError('没有前一交易日历，不能用自然日冒充交易日')
+    return max(parsed)
+
+
+def _details(kind):
+    return get_trade_detail_data(ACCOUNT_ID, 'STOCK', kind)
+
+
+class _Position:
+    def __init__(self, item=None):
+        self.total_amount = int(getattr(item, 'm_nVolume', 0) or 0)
+        self.closeable_amount = int(getattr(item, 'm_nCanUseVolume', 0) or 0)
+        self.amount = self.total_amount
+        self.avg_cost = float(getattr(item, 'm_dOpenPrice', 0) or 0)
+        self.value = float(getattr(item, 'm_dMarketValue', getattr(item, 'm_dInstrumentValue', 0)) or 0)
+
+
+class _Positions(dict):
+    def __missing__(self, key):
+        return _Position()
+
+
+class _Portfolio:
+    @property
+    def available_cash(self):
+        rows = _details('ACCOUNT')
+        if not rows:
+            raise ValueError('QMT没有返回账户资金；请检查回测账号与初始资金')
+        return float(rows[0].m_dAvailable)
+
+    @property
+    def cash(self):
+        return self.available_cash
+
+    @property
+    def total_value(self):
+        rows = _details('ACCOUNT')
+        if not rows:
+            raise ValueError('QMT没有返回账户资产')
+        return float(rows[0].m_dBalance)
+
+    @property
+    def positions(self):
+        result = _Positions()
+        for item in _details('POSITION'):
+            if getattr(item, 'm_nVolume', 0) > 0:
+                code = item.m_strInstrumentID + '.' + item.m_strExchangeID
+                result[_jqcode(code)] = _Position(item)
+        return result
+
+
+class _Context:
+    portfolio = _Portfolio()
+
+    @property
+    def current_dt(self):
+        return _now()
+
+    @property
+    def previous_date(self):
+        return _previous_day()
+
+
+class _Log:
+    def info(self, message, *args):
+        print(message % args if args else message)
+
+    warn = info
+    warning = info
+    error = info
+    debug = info
+
+    def set_level(self, *args):
+        return None
+
+
+log = _Log()
+
+
+def _history_status(security, period, warmup_days, start, end):
+    begin = start - _dt.timedelta(days=warmup_days)
+    raw = _C.get_market_data_ex(fields=['close'], stock_code=[security], period=period,
+                              start_time=_stamp(begin), end_time=_stamp(end), count=-1,
+                              dividend_type='none', fill_data=False, subscribe=False)
+    frame = (raw or {}).get(security)
+    if frame is None or frame.empty:
+        return False, '%s %s 本地区间为空' % (security, period)
+    def parse(value):
+        text = str(value)
+        if text.isdigit() and len(text) in (8, 14):
+            return pd.to_datetime(text, format='%Y%m%d' if len(text) == 8 else '%Y%m%d%H%M%S')
+        if text.isdigit() and len(text) == 13:
+            return pd.to_datetime(timetag_to_datetime(int(text), '%Y%m%d%H%M%S'), format='%Y%m%d%H%M%S')
+        return pd.to_datetime(value)
+    dates = pd.DatetimeIndex([parse(value) for value in frame.index])
+    valid = (dates >= begin) & (dates <= end) & (np.asarray(pd.to_numeric(frame['close'], errors='coerce').values) > 0)
+    dates = dates[valid].unique().sort_values()
+    info = '%s %s 有效%s根，首尾%s至%s' % (security, period, len(dates),
+                dates.min() if len(dates) else '-', dates.max() if len(dates) else '-')
+    if not len(dates):
+        return False, info
+    # 只做本地可用性验收，不用自然日/工作日伪造交易所日历。
+    in_test = dates[(dates >= start) & (dates <= end)]
+    if not len(in_test):
+        return False, info + '；回测区间无有效数据'
+    if in_test.min() > start + _dt.timedelta(days=10) or in_test.max() < end - _dt.timedelta(days=10):
+        return False, info + '；首尾覆盖不足（保留节假日余量）'
+    needed = {120: 61, 40: 10, 80: 32}.get(warmup_days, 0)
+    if needed and len(dates[dates < start]) < needed:
+        return False, info + '；预热不足%s根' % needed
+    if period == '1m':
+        # 部分数据刚写入时只有几根，不能据此放行整段回测。
+        counts = pd.Series(1, index=in_test).groupby(in_test.normalize()).sum()
+        if (counts < 240).any():
+            return False, info + '；存在不足240根的分钟交易日'
+    return True, info
+
+
+def _download_today():
+    # 下载能力相对电脑当前日期，不是相对回测日期。
+    return _dt.datetime.combine(_dt.date.today(), _dt.time())
+
+
+def _prepare_history(start, end):
+    if not AUTO_DOWNLOAD_HISTORY:
+        print('[数据准备] 自动补数已关闭，仅使用本地数据')
+        return
+    if MINUTE_DOWNLOAD_LOOKBACK_DAYS <= 0:
+        raise ValueError('分钟历史补数范围必须大于零')
+    cutoff = _download_today() - _dt.timedelta(days=MINUTE_DOWNLOAD_LOOKBACK_DAYS)
+    missing = []
+    blocked = []
+    for security, period, warmup_days in HISTORY_REQUIREMENTS:
+        ready, detail = _history_status(security, period, warmup_days, start, end)
+        print('[本地预检]', '通过' if ready else '缺失或不足', detail)
+        if ready:
+            print('[跳过补数]', security, period, '本地验收已通过，包括超过下载年限的已有数据')
+            continue
+        begin = start - _dt.timedelta(days=warmup_days)
+        if period in ('1m', '5m') and begin < cutoff:
+            blocked.append('%s %s 请求开始%s，配置的可补起点%s；%s' %
+                           (security, period, begin, cutoff, detail))
+        missing.append((security, period, warmup_days))
+    # 全部预检后再发请求，避免不可补的分钟区间导致其他数据也重复下载。
+    if blocked:
+        raise RuntimeError('分钟历史超出本终端配置的最近%s天补数范围，且本地验收未通过；不下载、不等待。'
+                           '请手动选择可补区间，或准备旧分钟数据；代码不会自动修改日期或改为日线。详情：%s'
+                           % (MINUTE_DOWNLOAD_LOOKBACK_DAYS, '; '.join(blocked)))
+    if not missing:
+        print('[数据准备完成] 全部本地验收通过，无需下载')
+        return
+    downloader = globals().get('download_history_data')
+    if not callable(downloader):
+        raise RuntimeError('当前终端未提供内置download_history_data；请在QMT历史数据下载界面补齐数据，或关闭AUTO_DOWNLOAD_HISTORY使用已备数据')
+    for security, period, warmup_days in missing:
+        begin = start - _dt.timedelta(days=warmup_days)
+        begin_text, end_text = begin.strftime('%Y%m%d%H%M%S'), end.strftime('%Y%m%d%H%M%S')
+        print('[补数请求]', security, period, begin_text, '至', end_text)
+        started = _clock.perf_counter()
+        try:
+            # 旧终端使用四参数形式；不假设其支持incrementally。
+            downloader(security, period, begin_text, end_text)
+        except Exception as error:
+            print('[补数异常]', security, period, str(error))
+            raise
+        print('[补数调用返回]', security, period, '耗时%.3f秒；返回不代表数据已完整，后续仍校验行情与K线日期'
+              % (_clock.perf_counter() - started))
+    if HISTORY_WAIT_SECONDS <= 0 or HISTORY_POLL_SECONDS <= 0:
+        raise ValueError('补数等待时限和轮询间隔必须大于零')
+    wait_start = _clock.perf_counter()
+    while True:
+        pending = []
+        for security, period, warmup_days in HISTORY_REQUIREMENTS:
+            ready, detail = _history_status(security, period, warmup_days, start, end)
+            print('[本地数据验收]', '通过' if ready else '等待', detail)
+            if not ready:
+                pending.append(detail)
+        if not pending:
+            print('[数据准备完成] 本地窗口可读、预热通过；继续初始化。可用性检查不等于逐根完整性证明')
+            return
+        elapsed = _clock.perf_counter() - wait_start
+        if elapsed >= HISTORY_WAIT_SECONDS:
+            raise RuntimeError('等待历史数据超时，未启动策略交易：' + '; '.join(pending))
+        print('[等待补数] 已等待%.1f秒，上限%s秒' % (elapsed, HISTORY_WAIT_SECONDS))
+        _clock.sleep(min(HISTORY_POLL_SECONDS, HISTORY_WAIT_SECONDS - elapsed))
+
+
+def get_price(security, start_date=None, end_date=None, frequency='daily', fields=None,
+              skip_paused=False, fq='pre', count=None, **kwargs):
+    if kwargs:
+        raise NotImplementedError('行情参数尚未适配: ' + str(kwargs))
+    if not isinstance(security, str):
+        raise NotImplementedError('本批次仅使用单证券行情查询')
+    requested = [fields] if isinstance(fields, str) else list(fields or ['close'])
+    period = {'daily': '1d', 'minute': '1m'}.get(frequency, frequency)
+    end = _stamp(end_date) or _stamp(_now())
+    # 不改变源策略的查询日期，也不把默认前复权替换成原始价。
+    native_fields = ['amount' if name == 'money' else name for name in requested]
+    started = _clock.perf_counter()
+    print('[行情请求]', _code(security), '周期', period, '截止', end, '根数', count, '复权', fq)
+    raw = _C.get_market_data_ex(fields=native_fields, stock_code=[_code(security)], period=period,
+                                start_time=_stamp(start_date), end_time=end,
+                                count=-1 if count is None else count,
+                                dividend_type={'pre': 'front', 'post': 'back', None: 'none'}[fq],
+                                fill_data=not skip_paused, subscribe=False)
+    print('[行情返回]', _code(security), '耗时%.3f秒' % (_clock.perf_counter() - started))
+    frame = raw.get(_code(security))
+    if frame is None or frame.empty:
+        raise ValueError('缺少真实历史行情: %s %s end=%s count=%s' % (security, period, end, count))
+    frame = frame.copy()
+    frame.columns = ['money' if name == 'amount' else name for name in frame.columns] if 'money' in requested else frame.columns
+    def normalize(value):
+        text = str(int(value)) if isinstance(value, (int, float, np.integer, np.floating)) else str(value)
+        if text.isdigit() and len(text) in (8, 14):
+            return pd.to_datetime(text, format='%Y%m%d' if len(text) == 8 else '%Y%m%d%H%M%S')
+        if text.isdigit() and len(text) == 13:
+            return pd.to_datetime(timetag_to_datetime(int(text), '%Y%m%d%H%M%S'), format='%Y%m%d%H%M%S')
+        return pd.to_datetime(value)
+    frame.index = pd.DatetimeIndex([normalize(value) for value in frame.index])
+    cutoff = pd.to_datetime(end, format='%Y%m%d' if len(end) == 8 else '%Y%m%d%H%M%S')
+    if period == '1d' and len(end) == 8:
+        frame = frame[frame.index.normalize() <= cutoff]
+    else:
+        frame = frame[frame.index <= cutoff]
+    if count is not None and len(frame) < count:
+        raise ValueError('历史预热不足: %s 请求%s根，实际%s根' % (security, count, len(frame)))
+    if frame[requested].isna().any().any():
+        raise ValueError('行情包含缺失值，不能用NaN静默跳过原策略: ' + security)
+    for field in ('open', 'high', 'low', 'close'):
+        if field in frame and (frame[field] <= 0).any():
+            raise ValueError('行情包含无效价格: ' + security)
+    return frame[requested]
+
+
+def attribute_history(security, count, unit='1d', fields=None, skip_paused=True, df=True, fq='pre'):
+    # 聚宽日线历史不含当日未完成K线。
+    end = _previous_day() if unit in ('1d', 'daily') else _now() - _dt.timedelta(minutes=1)
+    frame = get_price(security, end_date=end, frequency=unit, fields=fields,
+                       skip_paused=skip_paused, fq=fq, count=count)
+    return frame if df else {field: np.asarray(frame[field].values) for field in frame.columns}
+
+
+def _submit(side, kind, security, value):
+    if not _C.do_back_test:
+        raise RuntimeError('此交付版只允许回测，不允许实盘/模拟实盘下单')
+    if value <= 0:
+        return None
+    print('[原策略委托]', security, '方向', side, '委托方式', kind, '数值', value)
+    passorder(side, kind, ACCOUNT_ID, _code(security), 5, -1, value,
+              '真实原版迁移', 0, 'JQ_NATIVE', _C)
+    return None  # passorder不返回聚宽Order对象，不能冒充成交
+
+
+def order_value(security, value):
+    return _submit(23 if value > 0 else 24, 1102, security, abs(float(value)))
+
+
+def order_target(security, amount):
+    position = _Context.portfolio.positions[security]
+    diff = int(amount) - position.total_amount
+    if diff > 0:
+        return _submit(23, 1101, security, diff)
+    return _submit(24, 1101, security, min(-diff, position.closeable_amount))
+
+
+def order_target_value(security, value):
+    if value == 0:
+        return order_target(security, 0)
+    current = _Context.portfolio.positions[security].value
+    return order_value(security, float(value) - current)
+
+
+def get_trades():
+    return {str(getattr(row, 'm_strTradeID', index)): row for index, row in enumerate(_details('DEAL'))}
+
+
+def run_daily(function, time='open', reference_security=None):
+    aliases = {'before_open': '09:00:00', 'open': '09:30:00', 'after_close': '15:00:00'}
+    target = aliases.get(time, time)
+    if target != 'every_bar':
+        if len(target.split(':')) == 2:
+            target += ':00'
+        target = _dt.datetime.strptime(target, '%H:%M:%S').strftime('%H:%M:%S')
+    _SCHEDULE.append((function, target))
+
+
+def set_benchmark(code):
+    _SETTINGS['benchmark'] = _code(code)
+
+
+def set_option(name, value):
+    _SETTINGS[name] = value
+
+
+def set_universe(codes):
+    _UNIVERSE[:] = list(codes)
+
+
+def OrderCost(**kwargs):
+    return kwargs
+
+
+def set_order_cost(cost, type='stock'):
+    _SETTINGS['order_cost_' + type] = cost
+
+
+# ==================== 来源文件中的原始策略函数 ====================
+__ORIGINAL_SOURCE__
+
+
+# ==================== 内置QMT入口 ====================
+def init(ContextInfo):
+    global _C, _INITIALIZING, _LAST_DAY
+    _C = ContextInfo
+    if not ContextInfo.do_back_test:
+        raise RuntimeError('请使用历史回测验证，本版不启动实盘交易')
+    start = _dt.datetime.strptime(BACKTEST_START, '%Y-%m-%d %H:%M:%S')
+    end = _dt.datetime.strptime(BACKTEST_END, '%Y-%m-%d %H:%M:%S')
+    if end <= start:
+        raise ValueError('回测结束时间必须晚于开始时间')
+    ContextInfo.start = BACKTEST_START
+    ContextInfo.end = BACKTEST_END
+    _SCHEDULE[:] = []
+    _FIRED.clear()
+    _LAST_DAY = None
+    print('[回测配置] 主图', getattr(ContextInfo, 'stockcode', '未提供'),
+          '周期', getattr(ContextInfo, 'period', '未提供'),
+          '开始', getattr(ContextInfo, 'start', '未提供'),
+          '结束', getattr(ContextInfo, 'end', '未提供'))
+    _prepare_history(start, end)
+    ContextInfo.set_account(ACCOUNT_ID)
+    _INITIALIZING = True
+    try:
+        initialize(_Context())
+    finally:
+        _INITIALIZING = False
+    print('[真实原版迁移] 初始化完成，原参数', _SETTINGS)
+    print('[配置核对] 手续费、滑点、复权和基准请按原策略在QMT回测界面配置；代码不修改原仓位')
+
+
+def handlebar(ContextInfo):
+    global _C, _LAST_DAY
+    _C = ContextInfo
+    if not ContextInfo.do_back_test:
+        return
+    now = _now()
+    if not (_dt.datetime.strptime(BACKTEST_START, '%Y-%m-%d %H:%M:%S') <= now
+            <= _dt.datetime.strptime(BACKTEST_END, '%Y-%m-%d %H:%M:%S')):
+        raise RuntimeError('回测区间不一致：实际K线%s，代码配置%s至%s；停止执行交易，请检查终端日期及主图历史数据'
+                           % (now, BACKTEST_START, BACKTEST_END))
+    if _LAST_DAY != now.date():
+        _LAST_DAY = now.date()
+        print('[K线驱动]', now, 'barpos', ContextInfo.barpos)
+        if _SCHEDULE and now.hour == 0:
+            print('[周期提示] 当前K线时间为零点，定时任务可能无法触发；开盘调度策略请使用分钟周期')
+    context = _Context()
+    # 保留原调度，不把每分钟策略擅自改成每天一次。
+    for index, (function, target) in enumerate(_SCHEDULE):
+        key = (now.strftime('%Y%m%d'), index)
+        if target == 'every_bar' or (now.strftime('%H:%M:%S') >= target and key not in _FIRED):
+            if target != 'every_bar':
+                _FIRED.add(key)
+            print('[原调度]', now, function.__name__, '目标时刻', target)
+            started = _clock.perf_counter()
+            try:
+                function(context)
+            except Exception as error:
+                print('[调度异常]', now, function.__name__, type(error).__name__, str(error))
+                raise
+            print('[调度完成]', now, function.__name__, '耗时%.3f秒' % (_clock.perf_counter() - started))
+    if 'handle_data' in globals():
+        handle_data(context, None)
